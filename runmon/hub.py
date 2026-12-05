@@ -108,6 +108,8 @@ class HubConfig:
     walltime_warn_s: Tuple[float, ...] = (3600.0, 900.0, 300.0)
     walltime_grace_s: float = 300.0
     events_ring: int = 500
+    #: Recent events carried by ``status.json`` (file / SSH viewers see the log through it).
+    status_events: int = 200
     #: Serve live snapshots/events over TCP (see :mod:`runmon.server`).
     server: bool = False
     host: str = "auto"
@@ -554,7 +556,7 @@ class Hub:
 
     def write_status(self, snapshot: Optional[Dict[str, Any]] = None) -> None:
         """Atomically replace ``status.json`` with a snapshot."""
-        snap = snapshot or self.snapshot()
+        snap = snapshot or self.snapshot(events=self.cfg.status_events)
         path = os.path.join(self.run_dir, STATUS_FILE)
         tmp = f"{path}.tmp{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:

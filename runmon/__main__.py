@@ -84,10 +84,10 @@ def main(argv=None) -> int:
         run_dir = args.target or "runs/latest"
         from runmon import timeline as tl
         if args.ssh:
-            lines = lambda: qmod._lines_ssh(args.ssh, run_dir)              # noqa: E731
+            lines = lambda tail=None: qmod._lines_ssh(args.ssh, run_dir, tail=tail)     # noqa: E731
             tlines = lambda: qmod._lines_ssh(args.ssh, run_dir, filename=tl.TIMELINE_FILE)   # noqa: E731
         elif os.path.isdir(run_dir):
-            lines = lambda: qmod._lines_local(run_dir)                      # noqa: E731
+            lines = lambda tail=None: qmod._lines_local(run_dir, tail)       # noqa: E731
             tlines = lambda: tl.lines_local(run_dir)                        # noqa: E731
         else:
             lines = tlines = None                                           # host:port only
