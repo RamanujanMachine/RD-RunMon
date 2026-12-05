@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, Iterator, Optional
 
 from runmon import events as _events
 from runmon import lifecycle as _lifecycle
+from runmon.best import BestTracker
 from runmon.events import EventWriter, make_event
 from runmon.hub import Hub, HubConfig
 from runmon.progress import TaskNode
@@ -49,13 +50,14 @@ from runmon.worker import WorkerReporter
 __all__ = [
     "Hub", "HubConfig", "TaskNode", "start", "stop", "active", "hub", "event", "publish",
     "task", "open_task", "current_task", "watch", "register_pool", "unregister_pool",
-    "on_grace", "init_worker", "worker_file",
+    "on_grace", "init_worker", "worker_file", "best",
 ]
 
 _hub: Optional[Hub] = None
 _worker_writer: Optional[EventWriter] = None
 _worker_watcher: Optional[DeadlineWatcher] = None
 _worker_reporter: Optional[WorkerReporter] = None
+_worker_best: Optional[BestTracker] = None
 
 
 class _NullTask:
@@ -228,6 +230,26 @@ def unregister_pool(handle: Optional[int]) -> None:
         w.unregister_pool(handle)
 
 
+def best(name: str, value: Any, *, group: Any = None, item: Any = None, mode: str = "max",
+         **fields: Any) -> bool:
+    """Report a candidate best value, e.g. ``runmon.best("delta", d, group=cmf, item=shard)``.
+
+    Only improvements of that ``(name, group, item)`` are recorded (``mode="max"``:
+    larger is better; ``"min"``: smaller).  Cheap when it is not an improvement; works
+    in the main process and in workers; no-op when monitoring is off.  The web view
+    shows every group's best and its items' bests (see :mod:`runmon.best`).
+
+    :return: ``True`` if the value improved its item's best.
+    """
+    h = _h()
+    if h is not None:
+        return h.best_tracker.update(name, value, group, item, mode, **fields)
+    w = _w()
+    if w is not None and _worker_best is not None:
+        return _worker_best.update(name, value, group, item, mode, **fields)
+    return False
+
+
 def on_grace(callback: Callable[[], None]) -> None:
     """Run ``callback`` when the walltime grace period starts (main process)."""
     h = _h()
@@ -255,7 +277,7 @@ def init_worker(run_dir: str, role: str = "worker",
     worker's progress nodes belong under (e.g. ``runmon.current_task().id`` where
     the pool is created); by default the hub uses its deepest running node.
     """
-    global _worker_writer, _worker_watcher, _worker_reporter
+    global _worker_writer, _worker_watcher, _worker_reporter, _worker_best
     if _h() is not None:                       # a hub process is never a worker
         return
     path = worker_file(run_dir)
@@ -264,6 +286,8 @@ def init_worker(run_dir: str, role: str = "worker",
     _events.set_role(role)
     _worker_writer = EventWriter(path, lazy=True)     # no file unless the worker reports
     _worker_reporter = WorkerReporter(run_dir, role=role, parent=parent or None)
+    _worker_best = BestTracker(_worker_writer.write)
+    _worker_reporter.tick_hooks.append(lambda force: _worker_best.flush(force))
 
     def _fire(label: str, elapsed: float, detail: Optional[str]) -> None:
         event("watchdog", f"[watchdog] {label} still running after {elapsed:.0f}s"

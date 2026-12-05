@@ -54,6 +54,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from runmon import walltime as wt
+from runmon.best import BestBoard, BestTracker
 from runmon.events import EventWriter, FileTailer, level_value, make_event
 from runmon.progress import ProgressTree
 from runmon.sampler import ProcessSampler
@@ -113,6 +114,8 @@ class HubConfig:
     walltime_warn_s: Tuple[float, ...] = (3600.0, 900.0, 300.0)
     walltime_grace_s: float = 300.0
     events_ring: int = 500
+    #: Least seconds between two ``best`` events of one (name, group, item) (:mod:`runmon.best`).
+    best_gap_s: float = 5.0
     #: Progress trees of exited workers kept in the snapshot (newest; their nodes show as finished / lost).
     keep_worker_trees: int = 3
     #: Recent events carried by ``status.json`` (file / SSH viewers see the log through it).
@@ -182,6 +185,8 @@ class Hub:
         self._mem_alerted = False
         self._disk_alerted = False
         self.ring: Deque[Dict[str, Any]] = deque(maxlen=self.cfg.events_ring)
+        self.board = BestBoard()
+        self.best_tracker = BestTracker(self.publish, self.cfg.best_gap_s)
         self._pending: Deque[Dict[str, Any]] = deque()
         self._pools: Dict[int, "weakref.ref"] = {}
         self._pool_ids = itertools.count()
@@ -223,6 +228,8 @@ class Hub:
             path = self.tree.active_path()
             if path:
                 event["ctx"] = {"task": path}
+        if event.get("kind") == "best":
+            self.board.add(event)
         self.ring.append(event)
         self._pending.append(event)
         for listener in list(self._listeners):
@@ -354,6 +361,7 @@ class Hub:
     # ------------------------------------------------------------------
 
     def _drain(self) -> None:
+        self.best_tracker.flush()
         batch = []
         while self._pending:
             try:
@@ -475,6 +483,8 @@ class Hub:
     def _merge(self, events: List[Dict[str, Any]]) -> None:
         """Add worker events to the run's log, ring and listeners."""
         for ev in events:
+            if ev.get("kind") == "best":
+                self.board.add(ev)
             self.ring.append(ev)
             self._pending.append(ev)
             for listener in list(self._listeners):
@@ -653,6 +663,7 @@ class Hub:
             "pools": self.pools_info(),
             "walltime": wall,
             "alerts": dict(self.alerts),
+            "best": self.board.snapshot(),
             "monitor": {"ticks": self.ticks, "tick_ms": round(self.tick_cost_ms, 2),
                         "clients": sum(1 for c in list(self.server.clients.values()) if c.authed)
                         if self.server is not None and not self.server.closed else 0},
@@ -698,6 +709,7 @@ class Hub:
             self._tail_workers(final=True)
         except Exception:
             pass
+        self.best_tracker.flush(force=True)
         s = self.summary.as_dict()
         if s["samples"]:
             self.event("resource_summary", _summary_line(s), **s)
