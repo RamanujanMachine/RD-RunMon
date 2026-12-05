@@ -15,6 +15,8 @@
   --good-text: #006300; --est: #6250d6;
   /* stage markers: categorical slots 2-6 (slot 1 blue is the data line), violet for others */
   --stage-1: #eb6834; --stage-2: #1baf7a; --stage-3: #eda100; --stage-4: #e87ba4; --stage-5: #008300; --stage-x: #6250d6;
+  /* diverging scale for best values: blue (above 0) <-> neutral gray (0) <-> red (below 0) */
+  --div-pos: #2a78d6; --div-neg: #d6453d; --div-mid: #efefef;
 }
 @media (prefers-color-scheme: dark) {
   :root:where(:not([data-theme="light"])) {
@@ -25,6 +27,7 @@
     --series-1: #3987e5; --series-1-wash: #184f95;
     --good-text: #0ca30c; --est: #9085e9;
     --stage-1: #d95926; --stage-2: #199e70; --stage-3: #c98500; --stage-4: #d55181; --stage-5: #008300; --stage-x: #9085e9;
+    --div-pos: #3987e5; --div-neg: #e5534b; --div-mid: #383838;
   }
 }
 :root[data-theme="dark"] {
@@ -35,6 +38,7 @@
   --series-1: #3987e5; --series-1-wash: #184f95;
   --good-text: #0ca30c; --est: #9085e9;
   --stage-1: #d95926; --stage-2: #199e70; --stage-3: #c98500; --stage-4: #d55181; --stage-5: #008300; --stage-x: #9085e9;
+  --div-pos: #3987e5; --div-neg: #e5534b; --div-mid: #383838;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--page); color: var(--text-primary);
@@ -97,6 +101,19 @@ header.card { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center
 .chip { font-size: 12px; padding: 0 8px; border-radius: 999px; background: var(--surface-2); color: var(--text-secondary); }
 .pct { font-size: 12px; }
 
+/* best values */
+.bgroup { padding: 6px 0 10px; border-bottom: 1px solid var(--grid); }
+.bgroup:last-child { border-bottom: none; }
+.bhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 6px; }
+.bhead .gname { font-weight: 600; }
+.bhead .top { font-size: 20px; font-weight: 600; padding: 0 8px; border-radius: 6px; }
+.bgrid { display: flex; flex-wrap: wrap; gap: 2px; max-height: 156px; overflow: auto; }
+.bcell { font-size: 12px; min-width: 58px; text-align: right; padding: 1px 6px; border-radius: 4px; cursor: default; }
+.bcell.top { outline: 2px solid var(--text-primary); outline-offset: -2px; }
+.blegend { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+.blegend i { display: inline-block; width: 120px; height: 8px; border-radius: 4px;
+  background: linear-gradient(90deg, var(--div-neg), var(--div-mid), var(--div-pos)); }
+
 /* charts */
 .filters { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .chart { position: relative; }
@@ -158,6 +175,17 @@ tr.ERROR td, tr.CRITICAL td { background: color-mix(in srgb, var(--critical) 8%,
   <section class="card">
     <h2 id="progress-title">Progress</h2>
     <div class="tree" id="tree"><span class="muted">No progress reported yet.</span></div>
+  </section>
+
+  <section class="card" id="best-card" hidden>
+    <h2>Best values found so far <span class="muted" style="font-weight:400">· per group (e.g. CMF), then one number per item (e.g. shard), in the order first reported</span></h2>
+    <div class="filters" style="margin-bottom:6px">
+      <span class="secondary">Order:</span>
+      <button data-border="seen" aria-pressed="true">As reported</button>
+      <button data-border="value">Best first</button>
+      <span class="blegend secondary">−1 <i></i> +1 <span class="muted">(√ scale; outlined: the group's best)</span></span>
+    </div>
+    <div id="best"></div>
   </section>
 
   <div class="filters" role="group" aria-label="Chart time range">
@@ -283,7 +311,7 @@ function render(data) {
     + (meta.constants ? ` · ${meta.constants.join(", ")}` : "")
     + (snap.sample_age != null && snap.sample_age > 10 ? ` · sample ${Math.round(snap.sample_age)} s old` : "");
   document.title = `${snap.stage ? snap.stage + " · " : ""}${run.id || "run"} — Run Monitor`;
-  renderStages(); renderAlerts(); renderTiles(); renderTree(); renderTables(); renderSummary();
+  renderStages(); renderAlerts(); renderTiles(); renderTree(); renderTables(); renderSummary(); renderBest();
   for (const e of snap.events || []) if (e.kind === "stage_start") addStageMark(e.ts, (e.f || {}).stage);
   if (addEvents(snap.events || []) && live) renderEvents();
   const res = snap.resources;
@@ -386,6 +414,53 @@ function renderTree() {
   for (const t of running.length ? running : tasks.slice(-1)) walk(t, 0);
   if (!box.children.length) box.append(el("span", {class: "muted"}, "No progress reported yet."));
 }
+
+// Best values (runmon.best): one row per group, its best, then every item's best as a
+// coloured number.  Diverging scale centred at 0 (blue above, red below), √|v| so small
+// values near 0 still show; the printed sign carries the polarity too (never colour alone).
+let bestOrder = "seen", bestKey = null;
+const signed = (v) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(Math.abs(v) >= 10 ? 1 : 3);
+function paintBest(node, v, mode) {
+  const good = mode === "min" ? -v : v;           // "min" groups: below 0 is the good side
+  const t = Math.sqrt(Math.min(1, Math.abs(good)));
+  const pole = good >= 0 ? "--div-pos" : "--div-neg";
+  node.style.background = `color-mix(in srgb, var(${pole}) ${Math.round(t * 100)}%, var(--div-mid))`;
+  node.style.color = t > 0.62 ? "#fff" : "var(--text-primary)";
+}
+function renderBest() {
+  const groups = snap.best || [], card = $("best-card");
+  card.hidden = !groups.length;
+  const key = JSON.stringify(groups) + bestOrder;
+  if (!groups.length || key === bestKey) return;
+  bestKey = key;
+  const box = $("best"), scrolls = [...box.querySelectorAll(".bgrid")].map((g) => g.scrollTop);
+  box.replaceChildren();
+  groups.forEach((g, gi) => {
+    const wrap = el("div", {class: "bgroup"}), head = el("div", {class: "bhead"});
+    const label = g.name === "delta" ? "δ" : g.name;
+    head.append(el("span", {class: "gname"}, g.group || label));
+    const top = el("span", {class: "top num", title: `best ${label} of ${g.group || "the run"}`}, signed(g.best.value));
+    paintBest(top, g.best.value, g.mode); head.append(top);
+    const good = g.items.filter((it) => (g.mode === "min" ? it.value < 0 : it.value > 0)).length;
+    head.append(el("span", {class: "secondary"}, `${label} · best from ${g.best.item || "?"} at ${clock(g.best.ts)}`),
+      el("span", {class: "muted"}, `${g.items.length} item(s) · ${good} ${g.mode === "min" ? "below" : "above"} 0`));
+    const grid = el("div", {class: "bgrid", role: "list", "aria-label": `${label} per item of ${g.group}`});
+    const items = bestOrder === "value"
+      ? [...g.items].sort((a, b) => (g.mode === "min" ? a.value - b.value : b.value - a.value)) : g.items;
+    for (const it of items) {
+      const c = el("span", {class: "bcell num" + (it.item === g.best.item ? " top" : ""), role: "listitem",
+        title: `${it.item}: ${label} = ${it.value}\nreached at ${clock(it.ts)}${it.pid ? ` (process ${it.pid})` : ""}`}, signed(it.value));
+      paintBest(c, it.value, g.mode); grid.append(c);
+    }
+    wrap.append(head, grid); box.append(wrap);
+    if (scrolls[gi]) grid.scrollTop = scrolls[gi];
+  });
+}
+for (const b of document.querySelectorAll("[data-border]")) b.onclick = () => {
+  bestOrder = b.dataset.border;
+  for (const o of document.querySelectorAll("[data-border]")) o.setAttribute("aria-pressed", String(o === b));
+  snap && renderBest();
+};
 
 const firstSeen = {};                        // pid -> {rss, started}: baseline for "RSS growth"
 let procSort = {key: "cores", dir: -1};

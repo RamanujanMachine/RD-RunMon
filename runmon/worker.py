@@ -95,8 +95,9 @@ class WorkerReporter:
         self.tree = ProgressTree(on_change=self._on_change)
         self._pools: Dict[int, "weakref.ref"] = {}
         self._pool_ids = itertools.count()
-        #: Called on every tick of the reporter thread (e.g. flushing throttled reports).
-        self.tick_hooks: List[Callable[[], None]] = []
+        #: ``hook(force)`` on every tick of the reporter thread (``force=False``) and
+        #: before the final writes (``force=True``) — e.g. sending throttled reports.
+        self.tick_hooks: List[Callable[[bool], None]] = []
         self._lock = threading.RLock()
         self._written = False            # a state file exists
         self._last_write = 0.0
@@ -151,10 +152,18 @@ class WorkerReporter:
             self._last_write = time.monotonic()
             self._saved = changes
 
+    def _run_hooks(self, force: bool) -> None:
+        for hook in list(self.tick_hooks):
+            try:
+                hook(force)
+            except Exception:
+                pass
+
     def _on_change(self, change: str, node: TaskNode) -> None:
         self._changes += 1
         if change == "close" and not self._busy():
-            self.write()                 # the worker may exit right after its work
+            self._run_hooks(True)        # the worker may exit right after its work
+            self.write()
         elif time.monotonic() - self._last_write >= self.min_gap:
             self.write()
         else:
@@ -164,19 +173,11 @@ class WorkerReporter:
         while True:
             self._wake.wait(self.period)
             self._wake.clear()
-            for hook in list(self.tick_hooks):
-                try:
-                    hook()
-                except Exception:
-                    pass
+            self._run_hooks(False)
             if self._busy() or self._saved != self._changes:
                 self.write()
 
     def close(self) -> None:
-        """Write the final state (e.g. at worker exit)."""
-        for hook in list(self.tick_hooks):
-            try:
-                hook()
-            except Exception:
-                pass
+        """Send pending reports and write the final state (e.g. at worker exit)."""
+        self._run_hooks(True)
         self.write()

@@ -117,6 +117,8 @@ def run(run_dir: str, speed: float = 1.0, workers: int = 4) -> None:
                         node.advance()
                     node.metric(hyperplanes=rng.randint(30, 60))
                 st.advance()
+            for i in range(60):                    # a big CMF: many shards with a best δ each
+                runmon.best("delta", rng.uniform(-1.0, 0.08), group="MeijerG(5,5) / zeta(3)", item=f"shard {i}")
             runmon.event("extraction_done", f"{len(shards)} shards found", shards=len(shards))
 
         pool = _Pool("stage", workers, run_dir)
@@ -147,6 +149,7 @@ def run(run_dir: str, speed: float = 1.0, workers: int = 4) -> None:
                             if vals and (max(vals) > best or rng.random() < 0.3):
                                 k += 1
                                 best = max(best, max(vals))
+                            runmon.best("delta", best, group="pFq(3,2,-1) / zeta(3)", item=f"shard {s}")
                             T = schedule_temperature(k, T0, "log")
                             est = sa_estimator(k, steps, T0=T0, Tmin=Tmin, max_iters=max_iters,
                                                max_total_steps=max_steps, schedule="log")

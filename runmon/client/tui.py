@@ -186,6 +186,20 @@ def _events(s: Dict[str, Any], n: int = 10) -> Table:
     return table
 
 
+def _best(s: Dict[str, Any]) -> Text:
+    """One line per group of best values: its best, from which item, how many items are on the good side."""
+    out = Text()
+    for i, g in enumerate(s.get("best") or []):
+        v, mode = g["best"]["value"], g.get("mode", "max")
+        good = sum(1 for it in g["items"] if (it["value"] < 0 if mode == "min" else it["value"] > 0))
+        on_good_side = v < 0 if mode == "min" else v > 0
+        out.append(("\n" if i else "") + f"{g.get('group') or g.get('name')}  ")
+        out.append(f"{v:+.4f}", style="bold blue" if on_good_side else "bold red")
+        out.append(f"  {g.get('name')} · from {g['best'].get('item') or '?'} · {len(g['items'])} item(s), "
+                   f"{good} {'below' if mode == 'min' else 'above'} 0", style="dim")
+    return out
+
+
 def render(snapshot: Optional[Dict[str, Any]], source: str = "") -> Group:
     """Renderable for one snapshot (``None`` → waiting screen)."""
     if not snapshot:
@@ -197,6 +211,8 @@ def render(snapshot: Optional[Dict[str, Any]], source: str = "") -> Group:
                            title="Alerts", border_style="yellow"))
     parts.append(Panel(_progress(snapshot), title=f"Progress — {snapshot.get('current') or ''}",
                        border_style="cyan"))
+    if snapshot.get("best"):
+        parts.append(Panel(_best(snapshot), title="Best values", border_style="blue"))
     parts.append(Panel(_resources(snapshot), title="Processes & memory", border_style="green"))
     if snapshot.get("pools"):
         parts.append(Panel(_pools(snapshot), title="Pools", border_style="green"))
