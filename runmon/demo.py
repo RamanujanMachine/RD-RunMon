@@ -49,7 +49,7 @@ def _trajectory(args):
         runmon.event("task_failed", f"trajectory {shard}:{i} raised ZeroDivisionError (simulated)",
                      "WARNING", shard=shard, trajectory=i)
         return None
-    return random.Random(i).uniform(-0.8, 0.1)
+    return random.Random(shard * 7919 + i).uniform(-0.8, 0.1)
 
 
 class _Pool:
