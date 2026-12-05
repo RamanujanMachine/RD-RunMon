@@ -143,7 +143,10 @@ same targets as `watch`, so it also works for a cluster run over `--ssh`. The pa
   both charts. Every `kind="stage"` progress node writes `stage_start` / `stage_end`
   events.
 - **Tables:** processes and pools.
-- **Events:** filterable, with a "search full log" button that runs `runmon query`.
+- **Events:** filterable, with a "search full log" button that runs `runmon query`. The page keeps
+  every event it receives (newest 5000) and, when it opens, loads the last 1000 lines of
+  `events.jsonl` (`/api/tail`), so a burst of events is never cut to a snapshot's last few. Scrolled
+  down, the list stays where you are while new events arrive on top.
 
 The page has no external dependencies and follows the system's light or dark theme
 (override with `?theme=light` or `?theme=dark`). The server is read-only, listens on
