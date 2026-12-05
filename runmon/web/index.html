@@ -358,7 +358,9 @@ function renderTree() {
     const row = el("div", {class: "node" + (n.status !== "running" ? " finished" : "")});
     const name = el("div", {class: "name", title: n.name || ""});
     name.style.paddingLeft = `${depth * 18}px`;
-    name.textContent = (depth ? "└ " : "") + (n.name || "") + (n.status === "done" ? "  ✓" : n.status === "failed" ? "  ✕" : "");
+    name.textContent = (depth ? "└ " : "") + (n.name || "")
+      + (n.status === "done" ? "  ✓" : n.status === "failed" ? "  ✕" : n.status === "lost" ? "  ✕ lost (process exited)" : "");
+    if (n.pid) name.title = `${n.name} — worker process ${n.pid}`;
     const barWrap = el("div");
     const f = n.fraction;
     const bar = el("div", {class: "pbar" + (n.estimated ? " est" : ""), role: "progressbar",
@@ -429,7 +431,9 @@ function renderTables() {
   const pl = $("pools"); pl.replaceChildren();
   for (const p of snap.pools || []) {
     const tr = el("tr");
-    tr.append(el("td", {}, p.name), el("td", {class: "r"}, `${p.workers}/${p.requested ?? p.workers}`),
+    const pname = el("td", {title: p.owner_pid ? `in worker process ${p.owner_pid}` : "main process"}, p.name);
+    if (p.owner) pname.append(el("span", {class: "muted"}, ` · ${p.owner}`));
+    tr.append(pname, el("td", {class: "r"}, `${p.workers}/${p.requested ?? p.workers}`),
       el("td", {class: "r"}, p.in_flight ?? ""), el("td", {class: "r"}, p.completed ?? ""),
       el("td", {class: "r" + (p.deaths ? " grow" : "")}, p.deaths ?? 0), el("td", {class: "r"}, p.shrinks ?? ""),
       el("td", {class: "r"}, p.grows ?? ""), el("td", {class: "r"}, p.peak_mb ? Math.round(p.peak_mb) : ""));

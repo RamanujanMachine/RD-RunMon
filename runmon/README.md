@@ -81,6 +81,17 @@ Every call is a no-op when monitoring is off.
 Pools report themselves with `runmon.register_pool(pool)`: any object with
 `monitor_info() -> {"name", "workers", "pids", ...}` (held weakly).
 
+**Workers report progress and pools too.** After `init_worker`, `runmon.task` /
+`open_task` / `current_task` return real nodes and `register_pool` works in that
+process. A worker writes its tree and pools to `workers/state.w<pid>.json` (replaced
+atomically every 2 s while something runs, and at once when its last node closes),
+from one daemon thread that only sleeps and writes. The hub shows the nodes under the
+node given as `init_worker(run_dir, parent=<node id>)` (else its deepest running node),
+lists the pools with its own (with the worker's running node as `owner`), counts the
+worker's progress for the stall alert, and marks the running nodes of a worker that
+exited as `lost` (a `worker_lost` event). Heartbeats leave worker nodes out, so the
+event log does not grow with the number of workers.
+
 ### Progress
 
 A node's completed fraction is its explicit estimate if it has one, else

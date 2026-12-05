@@ -33,6 +33,10 @@ The hub can be stopped from a signal handler (see :mod:`runmon.lifecycle`):
 Pools register with :meth:`register_pool`: any object with a
 ``monitor_info() -> dict`` method (``name``, ``workers``, ``pids`` ...) — held
 weakly, so a closed pool disappears on its own.
+
+Worker processes report their own progress nodes and pools through state files
+(:mod:`runmon.worker`), read with the worker event files: the snapshot shows the
+nodes under the node they belong to, and the pools with the hub's own.
 """
 
 from __future__ import annotations
@@ -55,6 +59,7 @@ from runmon.progress import ProgressTree
 from runmon.sampler import ProcessSampler
 from runmon.timeline import TIMELINE_FILE, RunSummary, TimelineAggregator, disk_free_mb
 from runmon.watchdog import DeadlineWatcher
+from runmon.worker import STATE_GLOB, pools_info as _pools_info, state_pid
 
 STATUS_FILE = "status.json"
 
@@ -108,6 +113,8 @@ class HubConfig:
     walltime_warn_s: Tuple[float, ...] = (3600.0, 900.0, 300.0)
     walltime_grace_s: float = 300.0
     events_ring: int = 500
+    #: Progress trees of exited workers kept in the snapshot (newest; their nodes show as finished / lost).
+    keep_worker_trees: int = 3
     #: Recent events carried by ``status.json`` (file / SSH viewers see the log through it).
     status_events: int = 200
     #: Serve live snapshots/events over TCP (see :mod:`runmon.server`).
@@ -179,6 +186,14 @@ class Hub:
         self._pools: Dict[int, "weakref.ref"] = {}
         self._pool_ids = itertools.count()
         self._tailers: Dict[str, FileTailer] = {}
+        #: Worker state files (:mod:`runmon.worker`): live states by pid, the file's
+        #: mtime when last read, the hub node id each worker's nodes go under (also
+        #: kept in its state as ``anchor``), and the last few states of workers that
+        #: have exited (still shown as finished / lost).
+        self._wstates: Dict[int, Dict[str, Any]] = {}
+        self._wmtime: Dict[str, int] = {}
+        self._wanchor: Dict[int, Optional[int]] = {}
+        self._wgone: Deque[Tuple[int, Dict[str, Any]]] = deque(maxlen=self.cfg.keep_worker_trees)
         self._grace_callbacks: List[Callable[[], None]] = list(self.cfg.grace_callbacks)
         self._listeners: List[Callable[[Dict[str, Any]], None]] = list(self.cfg.listeners)
         self.last_sample: Optional[Dict[str, Any]] = None
@@ -363,11 +378,99 @@ class Hub:
                 except OSError:
                     pass
                 self._tailers.pop(path, None)
+        self._read_worker_states(wdir)
         if final:
             try:
                 os.rmdir(wdir)                      # only if empty
             except OSError:
                 pass
+
+    def _read_worker_states(self, wdir: str) -> None:
+        """Load changed worker state files; retire the states of workers that exited."""
+        for path in glob.glob(os.path.join(wdir, STATE_GLOB)):
+            pid = state_pid(path)
+            if pid is None:
+                continue
+            try:
+                mtime = os.stat(path).st_mtime_ns
+            except OSError:
+                continue
+            if self._wmtime.get(path) != mtime:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        st = json.load(f)
+                except (OSError, ValueError):
+                    st = None                       # replaced atomically, so only if unreadable
+                if isinstance(st, dict):
+                    self._wmtime[path] = mtime
+                    self._wstates[pid] = st
+                    if pid not in self._wanchor:
+                        anchor = st.get("parent")
+                        if anchor is None:
+                            node = self.tree.active_node()
+                            anchor = node.id if node is not None else None
+                        self._wanchor[pid] = anchor
+                    st["anchor"] = self._wanchor[pid]
+                    lp = st.get("last_progress")
+                    if isinstance(lp, (int, float)) and lp > self.tree.last_progress:
+                        self.tree.last_progress = lp        # a worker's progress is the run's (stall check)
+            if not _alive(pid):
+                st = self._wstates.pop(pid, None)
+                if st is not None:
+                    self._retire_worker(pid, st)
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                self._wmtime.pop(path, None)
+
+    def _retire_worker(self, pid: int, st: Dict[str, Any]) -> None:
+        """A worker exited: its running nodes become ``lost`` (it died mid-work)."""
+        lost: List[str] = []
+
+        def mark(nodes):
+            for n in nodes:
+                if n.get("status") == "running":
+                    n["status"] = "lost"
+                    n["eta"] = None
+                    lost.append(n.get("name", "?"))
+                mark(n.get("children") or [])
+
+        mark(st.get("tasks") or [])
+        st["pools"] = []
+        if st.get("tasks"):
+            self._wgone.append((pid, st))
+        if lost:
+            self.event("worker_lost", f"worker {pid} exited with running progress nodes: "
+                       + ", ".join(lost[:5]) + (" …" if len(lost) > 5 else ""), "WARNING",
+                       worker=pid, nodes=lost[:20])
+        self._wanchor.pop(pid, None)
+
+    def _with_workers(self, tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """``tasks`` (the hub's snapshot) with every worker's nodes put under their anchor
+        node (or at the top level when that node is gone).  Worker node ids become
+        ``"w<pid>:<id>"`` and carry ``pid``."""
+        entries = list(self._wgone) + list(self._wstates.items())
+        if not entries:
+            return tasks
+        index: Dict[Any, Dict[str, Any]] = {}
+        todo = list(tasks)
+        while todo:
+            n = todo.pop()
+            index[n.get("id")] = n
+            todo.extend(n.get("children") or [])
+
+        def tag(n: Dict[str, Any], pid: int) -> Dict[str, Any]:
+            return dict(n, id=f"w{pid}:{n.get('id')}", pid=pid,
+                        children=[tag(c, pid) for c in n.get("children") or []])
+
+        for pid, st in entries:
+            nodes = [tag(n, pid) for n in st.get("tasks") or []]
+            if not nodes:
+                continue
+            anchor = index.get(st.get("anchor"))
+            (anchor.setdefault("children", []) if anchor is not None else tasks).extend(nodes)
+        return tasks
 
     def _merge(self, events: List[Dict[str, Any]]) -> None:
         """Add worker events to the run's log, ring and listeners."""
@@ -381,18 +484,16 @@ class Hub:
                     pass
 
     def pools_info(self) -> List[Dict[str, Any]]:
-        """``monitor_info()`` of every live registered pool."""
-        out = []
-        for handle, ref in list(self._pools.items()):
-            pool = ref()
-            if pool is None:
-                self._pools.pop(handle, None)
+        """``monitor_info()`` of every live registered pool — the hub's own, then those
+        of running workers (with ``owner_pid`` and ``owner``, the worker's running node)."""
+        out = _pools_info(self._pools)
+        for pid, st in list(self._wstates.items()):
+            pools = st.get("pools") or []
+            if not pools:
                 continue
-            try:
-                info = dict(pool.monitor_info())
-            except Exception as e:
-                info = {"name": repr(pool), "error": repr(e)}
-            out.append(info)
+            running = [n.get("name") for n in st.get("tasks") or [] if n.get("status") == "running"]
+            for p in pools:
+                out.append(dict(p, owner_pid=pid, owner=running[-1] if running else None))
         return out
 
     def _sample(self) -> None:
@@ -524,8 +625,12 @@ class Hub:
     # Snapshots
     # ------------------------------------------------------------------
 
-    def snapshot(self, events: int = 50, depth: int = 8) -> Dict[str, Any]:
-        """Full JSON-ready state (what clients and ``status.json`` get)."""
+    def snapshot(self, events: int = 50, depth: int = 8, workers: bool = True) -> Dict[str, Any]:
+        """Full JSON-ready state (what clients and ``status.json`` get).
+
+        :param workers: Include the workers' progress nodes (heartbeats leave them out,
+            so the event log does not grow with the number of running workers).
+        """
         now = time.time()
         wall = None
         if self.deadline is not None:
@@ -542,7 +647,7 @@ class Hub:
             "sample_age": (now - sample["ts"]) if sample else None,
             "stage": self.tree.stage(),
             "current": self.tree.active_path(),
-            "tasks": self.tree.snapshot(depth),
+            "tasks": self._with_workers(self.tree.snapshot(depth)) if workers else self.tree.snapshot(depth),
             "resources": sample,
             "summary": self.summary.as_dict(),
             "pools": self.pools_info(),
@@ -564,7 +669,7 @@ class Hub:
         os.replace(tmp, path)
 
     def _heartbeat(self) -> None:
-        snap = self.snapshot(events=0, depth=3)
+        snap = self.snapshot(events=0, depth=3, workers=False)
         res = snap.get("resources") or {}
         self.event("heartbeat", "", "DEBUG", stage=snap["stage"], current=snap["current"],
                    tasks=snap["tasks"], totals=res.get("totals"), allocation=res.get("allocation"),
