@@ -2,7 +2,7 @@
 A simulated run for trying the monitor without a real workload.
 
 It has the shape of a Ramanujan's Dreams run — loading → extraction →
-analysis → search (simulated annealing per shard) → postprocess — and uses
+analysis → search (simulated annealing, shards in concurrent processes) → postprocess — and uses
 the real machinery: a pool of worker processes burning CPU, worker event
 files, a hang watchdog that fires in a worker, structured events (pool
 created / shrunk, a "worker died"), simulated-annealing progress from
@@ -91,6 +91,38 @@ class _Pool:
         runmon.event("pool_closed", f"{self.name} pool closed", name=self.name)
 
 
+def _shard_init(run_dir: str, parent: int) -> None:
+    runmon.init_worker(run_dir, role="shard", parent=parent)
+
+
+def _anneal_shard(s: int, unit: float, workers: int, run_dir: str) -> None:
+    """One shard's simulated annealing in its own process, with its own eval pool."""
+    rng = random.Random(100 + s)
+    T0, Tmin, max_iters, max_steps = 1.0, 1e-4, 40, 60 + 30 * s
+    pool = _Pool("eval", workers, run_dir)
+    try:
+        with runmon.task(f"shard {s} / zeta(3)", kind="shard") as node:
+            k = steps = 0
+            best = -1.0
+            while k < max_iters and steps < max_steps:
+                steps += 1
+                vals = [v for v in pool.map(_trajectory, [(10 + s, steps * 10 + j, 0.25 * unit, 0)
+                                                          for j in range(workers)]) if v is not None]
+                if vals and (max(vals) > best or rng.random() < 0.3):
+                    k += 1
+                    best = max(best, max(vals))
+                runmon.best("delta", best, group="pFq(3,2,-1) / zeta(3)", item=f"shard {s}")
+                T = schedule_temperature(k, T0, "log")
+                est = sa_estimator(k, steps, T0=T0, Tmin=Tmin, max_iters=max_iters,
+                                   max_total_steps=max_steps, schedule="log")
+                node.estimate(est.fraction(), T=round(T, 4), best_delta=round(best, 4),
+                              accepted=k, clock=est.dominant())
+                if s == 1 and steps == 20:
+                    pool.simulate_death()
+    finally:
+        pool.close()
+
+
 def run(run_dir: str, speed: float = 1.0, workers: int = 4) -> None:
     """Run the simulation (``speed`` > 1 is faster)."""
     unit = 1.0 / speed
@@ -136,29 +168,16 @@ def run(run_dir: str, speed: float = 1.0, workers: int = 4) -> None:
                 st.advance()
 
         with runmon.task("search", total=3, kind="stage") as st:
+            # Concurrent shards, as in Ramanujan's Dreams: one process per shard, each with
+            # its own eval pool; their progress nodes, pools and best δ reach the hub.
             with runmon.task("annealing", total=3, kind="method") as method:
-                for s in range(3):
-                    T0, Tmin, max_iters, max_steps = 1.0, 1e-4, 50, 400
-                    with runmon.task(f"shard {s} / zeta(3)", kind="shard") as node:
-                        k = steps = 0
-                        best = -1.0
-                        while k < max_iters and steps < max_steps:
-                            steps += 1
-                            vals = [v for v in pool.map(_trajectory, [(10 + s, steps * 10 + j, 0.2 * unit, 0)
-                                                                      for j in range(workers)]) if v is not None]
-                            if vals and (max(vals) > best or rng.random() < 0.3):
-                                k += 1
-                                best = max(best, max(vals))
-                            runmon.best("delta", best, group="pFq(3,2,-1) / zeta(3)", item=f"shard {s}")
-                            T = schedule_temperature(k, T0, "log")
-                            est = sa_estimator(k, steps, T0=T0, Tmin=Tmin, max_iters=max_iters,
-                                               max_total_steps=max_steps, schedule="log")
-                            node.estimate(est.fraction(), T=round(T, 4), best_delta=round(best, 4),
-                                          accepted=k, clock=est.dominant())
-                            if s == 1 and steps == 20:
-                                pool.simulate_death()
-                    method.advance()
-                    st.advance()
+                with ProcessPoolExecutor(3, mp_context=get_context("spawn"), initializer=_shard_init,
+                                         initargs=(run_dir, method.id)) as ex:
+                    futs = [ex.submit(_anneal_shard, s, unit, max(2, workers // 2), run_dir) for s in range(3)]
+                    for f in futs:
+                        f.result()
+                        method.advance()
+                        st.advance()
 
         with runmon.task("postprocess", total=30, kind="stage") as st:
             for _ in pool.map(_trajectory, [(99, i, 0.5 * unit, 0) for i in range(30)]):
