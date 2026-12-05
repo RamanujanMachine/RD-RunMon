@@ -105,6 +105,23 @@ out (`ClockEstimator`). It also handles simulated-annealing schedules:
 of the accepted-move count, so the estimate uses the budgets: accepted moves up to
 `min(max_iters, k at Tmin)`, and total steps.
 
+### Best values
+
+`runmon.best("delta", d, group=cmf, item=shard)` (any process) records the best value
+found so far per item and per group; only improvements count (`mode="max"` or
+`"min"`). Improvements travel as `best` events (level `DEBUG`, at most one per item
+every 5 s, the latest always sent), so the log keeps their history:
+
+```bash
+jq -c 'select(.kind == "best") | [.ts, .f.group, .f.item, .f.value]' events.jsonl
+```
+
+The snapshot's `best` lists each group's best and every item's best. The browser view
+shows one row per group (its best, from which item, how many items are on the good
+side of 0), then one number per item, coloured on a diverging scale (blue above 0, red
+below, intensity √|v| up to 1). The grid scrolls for groups with hundreds of items and
+can be ordered best first.
+
 ### Allocation, not machine
 
 Pass `cores` / `memory_mb` (the job's request). Utilization is reported against
