@@ -81,17 +81,34 @@ def format_event(e: Dict[str, Any]) -> str:
             + (f"   [{task}]" if task else ""))
 
 
-def _lines_local(path: str) -> Iterator[bytes]:
+#: Bytes read per line wanted when reading only the end of a local log (``tail``).
+_TAIL_BYTES_PER_LINE = 4096
+
+
+def _lines_local(path: str, tail: Optional[int] = None) -> Iterator[bytes]:
+    """Lines of a run's ``events.jsonl``; with ``tail``, only (about) the last ``tail`` lines."""
     if os.path.isdir(path):
         path = os.path.join(path, "events.jsonl")
     with open(path, "rb") as f:
+        if tail:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - tail * _TAIL_BYTES_PER_LINE)
+            f.seek(start)
+            if start:
+                f.readline()                       # a partial first line
+            lines = f.readlines()
+            yield from lines[-tail:]
+            return
         yield from f
 
 
-def _lines_ssh(target: str, path: str, ssh: str = "ssh", filename: str = "events.jsonl") -> Iterator[bytes]:
+def _lines_ssh(target: str, path: str, ssh: str = "ssh", filename: str = "events.jsonl",
+               tail: Optional[int] = None) -> Iterator[bytes]:
+    """Lines of a remote run's file over SSH; with ``tail``, only its last ``tail`` lines."""
     from runmon.client.sources import remote_path
+    reader = f"tail -n {int(tail)}" if tail else "cat"
     cmd = (f'p="$(readlink -f {remote_path(path)})"; '
-           f'if [ -d "$p" ]; then p="$p/{filename}"; fi; cat "$p" 2>/dev/null')
+           f'if [ -d "$p" ]; then p="$p/{filename}"; fi; {reader} "$p" 2>/dev/null')
     proc = subprocess.Popen([ssh, "-o", "BatchMode=yes", target, cmd], stdout=subprocess.PIPE)
     try:
         yield from proc.stdout

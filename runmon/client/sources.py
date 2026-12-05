@@ -31,20 +31,72 @@ import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Sequence
 
+from runmon.events import FileTailer
 from runmon.server import INFO_FILE, PROTOCOL_VERSION
 
 #: Record separator between streamed status.json copies (SshFileSource).
 _RS = "\x1e"
 
+#: Events a source keeps for its viewers (the newest; the full log stays on disk).
+EVENT_BUFFER = 2000
+
+
+def event_key(e: Dict[str, Any]) -> tuple:
+    """Identity of an event: ``(pid, seq, ts)`` (``seq`` alone repeats across processes)."""
+    return (e.get("pid"), e.get("seq"), e.get("ts"))
+
+
+class EventBuffer:
+    """The newest events a viewer has seen, without duplicates, oldest first.
+
+    Snapshots repeat the run's last events and live connections deliver each
+    event once more on their own; merging both here means no event seen by the
+    source is dropped from the view (bounded by ``maxlen``).
+    """
+
+    def __init__(self, maxlen: int = EVENT_BUFFER):
+        self.maxlen = maxlen
+        self._events: Deque[Dict[str, Any]] = deque()
+        self._keys: set = set()
+
+    def add(self, events) -> List[Dict[str, Any]]:
+        """Append the events not seen yet; returns them."""
+        new = []
+        for e in events or ():
+            k = event_key(e)
+            if k in self._keys:
+                continue
+            self._keys.add(k)
+            self._events.append(e)
+            new.append(e)
+        while len(self._events) > self.maxlen:
+            self._keys.discard(event_key(self._events.popleft()))
+        return new
+
+    def list(self) -> List[Dict[str, Any]]:
+        """The buffered events, oldest first."""
+        return list(self._events)
+
+    def __len__(self) -> int:
+        return len(self._events)
+
 
 class FileSource:
-    """Snapshots from ``<run_dir>/status.json``."""
+    """Snapshots from ``<run_dir>/status.json``; events also from ``events.jsonl``.
+
+    ``status.json`` is replaced only every few seconds and carries only the last
+    events, so the source also tails the event log itself (new lines since it
+    was opened): every event reaches the view, as soon as the hub writes it.
+    """
 
     def __init__(self, run_dir: str):
         self.run_dir = run_dir
         self.label = f"file {run_dir}"
         self.state = "file"
         self._last: Optional[Dict[str, Any]] = None
+        self._events = EventBuffer()
+        self._tailer = FileTailer(os.path.join(run_dir, "events.jsonl"))
+        self._tailer.skip_to_end()                 # older events: from status.json / the log search
 
     def snapshot(self) -> Optional[Dict[str, Any]]:
         try:
@@ -52,9 +104,13 @@ class FileSource:
                 self._last = json.load(f)
         except (OSError, ValueError):
             pass                                   # missing or mid-replace: keep the last one
-        if self._last and self._last.get("run", {}).get("stopped"):
+        if self._last is None:
+            return None
+        self._events.add(self._tailer.read_new())          # the log first: it is in order
+        self._events.add(self._last.get("events"))         # + any not yet written to it
+        if self._last.get("run", {}).get("stopped"):
             self.state = "run ended"
-        return self._last
+        return dict(self._last, events=self._events.list())
 
     def close(self) -> None:
         pass
@@ -79,7 +135,7 @@ class SocketSource:
         self.run: Optional[Dict[str, Any]] = None
         self.bye: Optional[str] = None
         self._snap: Optional[Dict[str, Any]] = None
-        self._events: Deque[Dict[str, Any]] = deque(maxlen=200)
+        self._events = EventBuffer()
         self._lock = threading.Lock()
         self._sock: Optional[socket.socket] = None
         self._closed = False
@@ -143,9 +199,9 @@ class SocketSource:
         with self._lock:
             if kind == "snapshot":
                 self._snap = msg
-                self._events = deque(msg.get("events") or [], maxlen=200)
+                self._events.add(msg.get("events"))    # merge: a snapshot holds only the last few
             elif kind == "event":
-                self._events.append(msg.get("event") or {})
+                self._events.add([msg.get("event") or {}])
             elif kind == "bye":
                 self.bye = str(msg.get("reason", ""))
                 self.state = f"run ended ({self.bye})"
@@ -155,7 +211,7 @@ class SocketSource:
             if self._snap is None:
                 return None
             snap = dict(self._snap)
-            snap["events"] = list(self._events)       # newest events, even between snapshots
+            snap["events"] = self._events.list()      # every event seen, even between snapshots
             if self.bye is not None:
                 snap["run"] = dict(snap.get("run") or {}, stopped=True)
             return snap
@@ -243,6 +299,7 @@ class SshFileSource:
         self.label = f"ssh {target}:{run_dir} (status file)"
         self.state = "connecting"
         self._last: Optional[Dict[str, Any]] = None
+        self._events = EventBuffer()
         loop = (f'd="$(readlink -f {remote_path(run_dir)})"; '
                 f'while :; do cat "$d/status.json" 2>/dev/null; printf "\\n{_RS}\\n"; sleep {interval}; done')
         self._proc = subprocess.Popen(_ssh_base(ssh, target, opts) + [loop], stdout=subprocess.PIPE,
@@ -258,7 +315,9 @@ class SshFileSource:
                 buf = []
                 if text:
                     try:
-                        self._last = json.loads(text)
+                        snap = json.loads(text)
+                        self._events.add(snap.get("events"))
+                        self._last = dict(snap, events=self._events.list())
                         self.state = "ssh stream"
                     except ValueError:
                         pass

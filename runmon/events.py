@@ -171,6 +171,14 @@ class FileTailer:
         self._offset = 0
         self._partial = b""
 
+    def skip_to_end(self) -> None:
+        """Start reading at the file's current end (only lines appended from now on)."""
+        try:
+            self._offset = os.path.getsize(self.path)
+        except OSError:
+            self._offset = 0
+        self._partial = b""
+
     def caught_up(self) -> bool:
         """Everything in the file has been read (no torn line pending)."""
         try:

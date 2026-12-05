@@ -285,7 +285,7 @@ function render(data) {
   document.title = `${snap.stage ? snap.stage + " · " : ""}${run.id || "run"} — Run Monitor`;
   renderStages(); renderAlerts(); renderTiles(); renderTree(); renderTables(); renderSummary();
   for (const e of snap.events || []) if (e.kind === "stage_start") addStageMark(e.ts, (e.f || {}).stage);
-  if (live) renderEvents(snap.events || []);
+  if (addEvents(snap.events || []) && live) renderEvents();
   const res = snap.resources;
   if (res && res.totals) addSample(res.ts, res.totals.cpu_percent, res.totals.rss_mb, res.allocation,
                                    (res.pool_workers || {}).workers);
@@ -439,13 +439,33 @@ function renderTables() {
 }
 
 // ---------------- events ----------------
+// The page keeps every event it has seen (snapshots carry only new ones, see the
+// server's /api/stream), plus the end of events.jsonl loaded when the page opens.
 const LV = {DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50};
-function renderEvents(events) {
+const EV_KEEP = 5000, EV_SHOW = 1000;
+let evList = [], evKeys = new Set(), evSorted = true;
+const evKey = (e) => `${e.pid}:${e.seq}:${e.ts}`;
+function addEvents(events) {
+  let added = 0;
+  for (const e of events) {
+    const k = evKey(e);
+    if (evKeys.has(k)) continue;
+    if (evList.length && e.ts < evList[evList.length - 1].ts) evSorted = false;   // a worker's event merged late
+    evKeys.add(k); evList.push(e); added++;
+  }
+  if (!evSorted) { evList.sort((a, b) => a.ts - b.ts); evSorted = true; }
+  if (evList.length > EV_KEEP) for (const e of evList.splice(0, evList.length - EV_KEEP)) evKeys.delete(evKey(e));
+  return added;
+}
+function renderEvents(events = evList) {
   const min = LV[$("f-level").value] || 0, text = $("f-text").value.trim().toLowerCase();
   const rows = events.filter((e) => e.kind !== "heartbeat" && (LV[e.level] || 20) >= min && (!text ||
     `${e.kind} ${e.msg} ${(e.ctx || {}).task || ""}`.toLowerCase().includes(text)));
-  const tb = $("events"); tb.replaceChildren();
-  for (const e of rows.slice(-300).reverse()) {
+  const tb = $("events"), box = tb.closest(".scroll");
+  // Reading older events (scrolled down): keep them in place while new ones arrive on top.
+  const keep = box.scrollTop > 4 ? box.scrollHeight - box.scrollTop : null;
+  tb.replaceChildren();
+  for (const e of rows.slice(-EV_SHOW).reverse()) {
     const tr = el("tr", {class: e.level});
     const msg = el("td", {class: "ellip", title: e.msg + ((e.ctx || {}).task ? `\n[${e.ctx.task}]` : "")}, e.msg);
     tr.append(el("td", {class: "num muted"}, clock(e.ts)), el("td", {}, ""),
@@ -453,9 +473,11 @@ function renderEvents(events) {
     tr.children[1].append(el("span", {class: "lvl " + e.level}, e.level));
     tb.append(tr);
   }
-  $("f-info").textContent = live ? `${rows.length} recent event(s)` : $("f-info").textContent;
+  if (keep != null) box.scrollTop = box.scrollHeight - keep;
+  if (live) $("f-info").textContent = `${rows.length} event(s)` + (rows.length > EV_SHOW ? ` (newest ${EV_SHOW} shown)` : "")
+    + (evList.length >= EV_KEEP ? ` · page keeps the newest ${EV_KEEP}; "Search full log" for older` : "");
 }
-$("f-level").onchange = $("f-text").oninput = () => live && snap && renderEvents(snap.events || []);
+$("f-level").onchange = $("f-text").oninput = () => live && renderEvents();
 $("f-full").onclick = async () => {
   const p = new URLSearchParams({level: $("f-level").value, grep: $("f-text").value, limit: "1000"});
   $("f-info").textContent = "searching…";
@@ -466,7 +488,13 @@ $("f-full").onclick = async () => {
     $("f-info").textContent = r.error ? r.error : `${r.total} match(es) in the whole log${r.total > 1000 ? " (latest 1000 shown)" : ""}`;
   } catch (e) { $("f-info").textContent = "search failed"; }
 };
-$("f-live").onclick = () => { live = true; $("f-live").hidden = true; snap && renderEvents(snap.events || []); };
+$("f-live").onclick = () => { live = true; $("f-live").hidden = true; renderEvents(); };
+async function loadEventTail() {
+  try {
+    const r = await (await fetch("/api/tail?n=1000")).json();
+    if (addEvents(r.events || []) && live) renderEvents();
+  } catch (e) {}
+}
 
 // ---------------- charts (inline SVG, one series each + allocation reference) ----------------
 const NS = "http://www.w3.org/2000/svg";
@@ -629,6 +657,7 @@ function connect() {
   es.onerror = () => { $("state").className = "badge wait"; $("state-text").textContent = "web view reconnecting"; };
 }
 loadHistory().then(connect);
+loadEventTail();
 </script>
 </body>
 </html>

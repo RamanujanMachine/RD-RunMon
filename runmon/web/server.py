@@ -13,6 +13,7 @@ Endpoints (all GET, read-only):
 ``/api/stream``     Server-Sent Events: a ``snapshot`` message whenever it changes
 ``/api/history``    CPU / memory over the whole run (from ``timeline.jsonl``, one mean /
                     max record per minute; heartbeats for runs recorded without one)
+``/api/tail``       the last ``n`` events of the log (the page's list when it opens)
 ``/api/query``      search the event log (``kind``, ``level``, ``grep``, ``since``,
                     ``task``, ``limit``) — see :mod:`runmon.query`
 
@@ -36,11 +37,13 @@ from urllib.parse import parse_qs, urlparse
 
 from runmon import query as q
 from runmon import timeline
+from runmon.client.sources import EVENT_BUFFER, EventBuffer
 
 LOOPBACK = {"127.0.0.1", "localhost", "[::1]", "::1"}
 
-#: ``() -> iterable of raw JSON lines`` of the run's events.jsonl.
-LineReader = Callable[[], Iterable[bytes]]
+#: ``() -> iterable of raw JSON lines`` of the run's events.jsonl.  An events reader
+#: may also accept ``tail=n`` (only the last ``n`` lines; see :meth:`WebApp.tail`).
+LineReader = Callable[..., Iterable[bytes]]
 
 
 def _page() -> bytes:
@@ -101,6 +104,22 @@ class WebApp:
         except OSError:
             pass
         return {"history": out or beats, "stages": stages}
+
+    def tail(self, n: int) -> Dict[str, Any]:
+        """The last ``n`` events of the log, oldest first (reads only the end of the file
+        when the reader supports ``tail=``; else scans it)."""
+        if self.lines is None:
+            return {"events": []}
+        n = max(1, min(5000, n))
+        try:
+            lines = self.lines(tail=n)
+        except TypeError:                       # a reader without tail support
+            lines = self.lines()
+        try:
+            events = list(q.iter_matching(lines))
+        except OSError:
+            events = []
+        return {"events": events[-n:]}
 
     def query(self, params: Dict[str, str]) -> Dict[str, Any]:
         """Search the event log with the ``runmon query`` filters."""
@@ -163,6 +182,9 @@ def _handler(app: WebApp):
                     self._json(app.snapshot())
                 elif url.path == "/api/history":
                     self._json(app.history())
+                elif url.path == "/api/tail":
+                    n = params.get("n") or "1000"
+                    self._json(app.tail(int(n) if n.isdigit() else 1000))
                 elif url.path == "/api/query":
                     self._json(app.query(params))
                 elif url.path == "/api/stream":
@@ -177,15 +199,21 @@ def _handler(app: WebApp):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            # Each message carries only the events this page has not been sent yet
+            # (``events_delta``); the page keeps the list.  So a burst of events is
+            # never cut to the snapshot's last few, and messages stay small.
             last, quiet = None, 0.0
+            sent = EventBuffer(maxlen=4 * EVENT_BUFFER)
             while True:
                 data = app.snapshot()
                 snap = data.get("snapshot") or {}
                 events = snap.get("events") or []
-                key = (snap.get("ts"), len(events), events[-1].get("seq") if events else None,
-                       data["state"])
-                if key != last:
+                fresh = sorted(sent.add(events), key=lambda e: e.get("ts") or 0)
+                key = (snap.get("ts"), data["state"])
+                if key != last or fresh:
                     last = key
+                    if snap:
+                        data = dict(data, snapshot=dict(snap, events=fresh, events_delta=True))
                     payload = json.dumps(data, default=str)
                     self.wfile.write(f"event: snapshot\ndata: {payload}\n\n".encode())
                     self.wfile.flush()
