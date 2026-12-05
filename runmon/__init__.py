@@ -24,6 +24,8 @@ In a worker process (e.g. a pool initializer)::
 
     runmon.init_worker(run_dir)           # own events.w<pid>.jsonl + watchdog thread
     runmon.event("task_failed", "...", level="WARNING")
+    with runmon.task(f"shard {sid}", kind="shard") as node:   # shown by the main process's hub
+        node.estimate(0.3, T=0.5)
 
 Every function is a cheap no-op when monitoring was not started, so library
 code can report unconditionally.
@@ -42,6 +44,7 @@ from runmon.events import EventWriter, make_event
 from runmon.hub import Hub, HubConfig
 from runmon.progress import TaskNode
 from runmon.watchdog import DeadlineWatcher
+from runmon.worker import WorkerReporter
 
 __all__ = [
     "Hub", "HubConfig", "TaskNode", "start", "stop", "active", "hub", "event", "publish",
@@ -52,6 +55,7 @@ __all__ = [
 _hub: Optional[Hub] = None
 _worker_writer: Optional[EventWriter] = None
 _worker_watcher: Optional[DeadlineWatcher] = None
+_worker_reporter: Optional[WorkerReporter] = None
 
 
 class _NullTask:
@@ -80,6 +84,21 @@ def _h() -> Optional[Hub]:
     """The hub of *this* process (a ``fork``-ed child inherits the global, not the thread)."""
     h = _hub
     return h if h is not None and h.pid == os.getpid() else None
+
+
+def _w() -> Optional[WorkerReporter]:
+    """The worker reporter of *this* process (not one inherited through ``fork``)."""
+    w = _worker_reporter
+    return w if w is not None and w.pid == os.getpid() else None
+
+
+def _tree():
+    """The progress tree of this process: the hub's, a worker's, or ``None``."""
+    h = _h()
+    if h is not None:
+        return h.tree
+    w = _w()
+    return w.tree if w is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -145,26 +164,30 @@ def event(kind: str, msg: str = "", level: Any = "INFO", **fields: Any) -> None:
 
 
 def open_task(name: str, total: Optional[float] = None, kind: str = "task"):
-    """Open a progress node under the current one (close it with ``.close()``)."""
-    h = _h()
-    return h.tree.open(name, total, kind) if h is not None else NULL_TASK
+    """Open a progress node under the current one (close it with ``.close()``).
+
+    In a worker (after :func:`init_worker`) the node is the worker's; the hub
+    shows it under the main process's node (see :mod:`runmon.worker`).
+    """
+    t = _tree()
+    return t.open(name, total, kind) if t is not None else NULL_TASK
 
 
 @contextmanager
 def task(name: str, total: Optional[float] = None, kind: str = "task") -> Iterator[Any]:
     """``with runmon.task("search", total=n, kind="stage") as node:`` (no-op node when off)."""
-    h = _h()
-    if h is None:
+    t = _tree()
+    if t is None:
         yield NULL_TASK
         return
-    with h.tree.task(name, total, kind) as node:
+    with t.task(name, total, kind) as node:
         yield node
 
 
 def current_task():
     """Innermost open progress node of this thread (null node when off / none)."""
-    h = _h()
-    return (h.tree.current() or NULL_TASK) if h is not None else NULL_TASK
+    t = _tree()
+    return (t.current() or NULL_TASK) if t is not None else NULL_TASK
 
 
 @contextmanager
@@ -180,16 +203,29 @@ def watch(label: str, threshold: float, *, detail: Any = None, repeat: bool = Tr
 
 
 def register_pool(pool: Any) -> Optional[int]:
-    """Track a pool with ``monitor_info()`` (main process); returns a handle or ``None``."""
+    """Track a pool with ``monitor_info()`` (held weakly); returns a handle or ``None``.
+
+    Works in the main process and in a worker (after :func:`init_worker`): a
+    worker's pools reach the hub through its state file.
+    """
     h = _h()
-    return h.register_pool(pool) if h is not None else None
+    if h is not None:
+        return h.register_pool(pool)
+    w = _w()
+    return w.register_pool(pool) if w is not None else None
 
 
 def unregister_pool(handle: Optional[int]) -> None:
     """Stop tracking a pool."""
+    if handle is None:
+        return
     h = _h()
-    if h is not None and handle is not None:
+    if h is not None:
         h.unregister_pool(handle)
+        return
+    w = _w()
+    if w is not None:
+        w.unregister_pool(handle)
 
 
 def on_grace(callback: Callable[[], None]) -> None:
@@ -209,13 +245,17 @@ def worker_file(run_dir: str, pid: Optional[int] = None) -> str:
 
 
 def init_worker(run_dir: str, role: str = "worker",
-                on_watchdog: Optional[Callable[[str, float, Optional[str]], None]] = None) -> None:
-    """Set up monitoring in a worker: its own event file + a one-thread watchdog.
+                on_watchdog: Optional[Callable[[str, float, Optional[str]], None]] = None,
+                parent: Optional[int] = None) -> None:
+    """Set up monitoring in a worker: its own event file, a one-thread watchdog, and
+    its own progress tree and pools (:class:`runmon.worker.WorkerReporter`).
 
     Idempotent per process.  ``on_watchdog`` overrides the default (an event in
-    the worker's file).
+    the worker's file).  ``parent`` is the id of the main process's node this
+    worker's progress nodes belong under (e.g. ``runmon.current_task().id`` where
+    the pool is created); by default the hub uses its deepest running node.
     """
-    global _worker_writer, _worker_watcher
+    global _worker_writer, _worker_watcher, _worker_reporter
     if _h() is not None:                       # a hub process is never a worker
         return
     path = worker_file(run_dir)
@@ -223,6 +263,7 @@ def init_worker(run_dir: str, role: str = "worker",
         return
     _events.set_role(role)
     _worker_writer = EventWriter(path, lazy=True)     # no file unless the worker reports
+    _worker_reporter = WorkerReporter(run_dir, role=role, parent=parent or None)
 
     def _fire(label: str, elapsed: float, detail: Optional[str]) -> None:
         event("watchdog", f"[watchdog] {label} still running after {elapsed:.0f}s"

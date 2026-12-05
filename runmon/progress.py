@@ -230,11 +230,11 @@ class ProgressTree:
         else:
             node.close("done")
 
-    def active_path(self) -> str:
-        """Path of the deepest running node (any thread), for event context."""
+    def active_node(self) -> Optional[TaskNode]:
+        """The deepest running node (any thread; the longest path wins), or ``None``."""
         with self._lock:
             roots = list(self.roots)
-        best = ""
+        best, best_path = None, ""
         for r in roots:
             node = r
             if node.status != "running":
@@ -245,9 +245,14 @@ class ProgressTree:
                     break
                 node = running[-1]
             p = node.path()
-            if len(p) > len(best):
-                best = p
+            if len(p) > len(best_path):
+                best, best_path = node, p
         return best
+
+    def active_path(self) -> str:
+        """Path of the deepest running node (any thread), for event context."""
+        node = self.active_node()
+        return node.path() if node is not None else ""
 
     def stage(self) -> Optional[str]:
         """Name of the running ``kind="stage"`` node, if any."""

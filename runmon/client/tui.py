@@ -162,7 +162,8 @@ def _pools(s: Dict[str, Any]) -> Table:
     for col in ("pool", "workers", "in flight", "done", "deaths", "shrinks", "grows", "peak MB"):
         table.add_column(col, justify="right" if col != "pool" else "left")
     for p in s.get("pools", []):
-        table.add_row(str(p.get("name")), f"{p.get('workers', '?')}/{p.get('requested', p.get('workers', '?'))}",
+        name = str(p.get("name")) + (f" · {p['owner']}" if p.get("owner") else "")
+        table.add_row(name, f"{p.get('workers', '?')}/{p.get('requested', p.get('workers', '?'))}",
                       str(p.get("in_flight", "")), str(p.get("completed", "")),
                       Text(str(p.get("deaths", 0)), style="bold red" if p.get("deaths") else ""),
                       str(p.get("shrinks", "")), str(p.get("grows", "")),
